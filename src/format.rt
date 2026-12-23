@@ -1,0 +1,238 @@
+#![dialect(Rust)]
+
+//! Human-readable rendering of Tesla Owner API responses.
+
+use crate::json::Json;
+use crate::units;
+
+pub struct ProductSummary {
+    pub id: String,
+    pub vin: String,
+    pub display_name: String,
+    pub state: String,
+    pub in_service: bool,
+}
+
+pub fn extract_vehicles(products_root: &Json) -> Vec<ProductSummary> {
+    let mut out = Vec::new();
+    let Some(items) = products_root.get("response").and_then(|v| v.as_array()) else {
+        return out;
+    };
+    for item in items {
+        // Filter to vehicles (products with a VIN and id).
+        let Some(vin) = item.get_str("vin") else {
+            continue;
+        };
+        let id = item
+            .get_str("id_s")
+            .map(|s| s.to_string())
+            .or_else(|| item.get_number_str("id").map(|s| s.to_string()))
+            .unwrap_or_default();
+        if id.is_empty() {
+            continue;
+        }
+        let display_name = item
+            .get_str("display_name")
+            .unwrap_or("Tesla")
+            .to_string();
+        let state = item.get_str("state").unwrap_or("unknown").to_string();
+        let in_service = item.get_bool("in_service").unwrap_or(false);
+        out.push(ProductSummary {
+            id,
+            vin: vin.to_string(),
+            display_name,
+            state,
+            in_service,
+        });
+    }
+    out
+}
+
+fn c_to_f(c: f64) -> f64 {
+    c * 9.0 / 5.0 + 32.0
+}
+
+fn format_psi(bar: f64) -> String {
+    if bar < 0.0 || bar > 10.0 {
+        return format!("{:.2} bar", bar);
+    }
+    let mbar = (bar * 1000.0 + 0.5) as u32;
+    let clamped = if mbar > 10_000 { 10_000 } else { mbar };
+    let psi_x10 = units::mbar_to_psi_x10(clamped);
+    format!("{}.{} psi", psi_x10 / 10, psi_x10 % 10)
+}
+
+fn format_model_name(car_type: &str, trim: &str) -> String {
+    let model = match car_type {
+        "models" | "models2" => "Model S",
+        "model3" => "Model 3",
+        "modelx" => "Model X",
+        "modely" => "Model Y",
+        "cybertruck" => "Cybertruck",
+        other => other,
+    };
+    if trim.is_empty() {
+        model.to_string()
+    } else {
+        format!("{} {}", model, trim.to_uppercase())
+    }
+}
+
+pub fn print_vehicle_list(vehicles: &[ProductSummary]) {
+    if vehicles.is_empty() {
+        println!("No vehicles found on this Tesla account.");
+        return;
+    }
+    for v in vehicles {
+        let svc = if v.in_service { " [IN SERVICE]" } else { "" };
+        println!("{}  (VIN: {}, ID: {}) — {}{}", v.display_name, v.vin, v.id, v.state, svc);
+    }
+}
+
+pub fn print_vehicle_status(summary: &ProductSummary, data_root: &Json) {
+    let Some(resp) = data_root.get("response") else {
+        println!("Unexpected response payload (missing 'response').");
+        return;
+    };
+
+    let name = resp
+        .get_str("display_name")
+        .or_else(|| resp.get("vehicle_state").and_then(|vs| vs.get_str("vehicle_name")))
+        .unwrap_or(summary.display_name.as_str());
+    let vin = resp.get_str("vin").unwrap_or(summary.vin.as_str());
+    let state = resp.get_str("state").unwrap_or(summary.state.as_str());
+
+    let vc = resp.get("vehicle_config");
+    let car_type = vc.and_then(|c| c.get_str("car_type")).unwrap_or("");
+    let trim = vc.and_then(|c| c.get_str("trim_badging")).unwrap_or("");
+    let color = vc.and_then(|c| c.get_str("exterior_color")).unwrap_or("");
+    let model_label = format_model_name(car_type, trim);
+
+    println!("============================================================");
+    if color.is_empty() {
+        println!("{} — {} ({})", name, model_label, state);
+    } else {
+        println!("{} — {} [{}] ({})", name, model_label, color, state);
+    }
+    println!("VIN: {}   ID: {}", vin, summary.id);
+    println!("============================================================");
+
+    if let Some(cs) = resp.get("charge_state") {
+        let raw_lvl = cs.get_i64("battery_level").unwrap_or(0);
+        let pct = units::clamp_percent(if raw_lvl < 0 { 0 } else { raw_lvl as u32 });
+        let limit = cs.get_i64("charge_limit_soc").unwrap_or(0);
+        let range = cs.get_f64("battery_range").unwrap_or(0.0);
+        let ideal = cs.get_f64("ideal_battery_range").unwrap_or(0.0);
+        let cstate = cs.get_str("charging_state").unwrap_or("Unknown");
+
+        println!("Battery:    {}%  ({:.1} mi rated / {:.1} mi ideal)", pct, range, ideal);
+        if cstate == "Charging" {
+            let volts = cs.get_i64("charger_voltage").unwrap_or(0);
+            let amps = cs.get_i64("charger_actual_current").unwrap_or(0);
+            let kw = cs.get_i64("charger_power").unwrap_or(0);
+            let rate = cs.get_f64("charge_rate").unwrap_or(0.0);
+            let added = cs.get_f64("charge_energy_added").unwrap_or(0.0);
+            let mins = cs.get_i64("minutes_to_full_charge").unwrap_or(0);
+            let (hrs, rem_mins) = units::split_hours_minutes(if mins < 0 { 0 } else { mins as u32 });
+            println!(
+                "Charging:   {} -> {}% target  ({}V / {}A / {} kW, +{:.1} mi/hr)",
+                cstate, limit, volts, amps, kw, rate
+            );
+            println!(
+                "            {}h {}m remaining  ({:.2} kWh added this session)",
+                hrs, rem_mins, added
+            );
+        } else {
+            let port = if cs.get_bool("charge_port_door_open").unwrap_or(false) {
+                "open"
+            } else {
+                "closed"
+            };
+            println!("Charging:   {}  (limit {}%, charge port {})", cstate, limit, port);
+        }
+    }
+
+    if let Some(cl) = resp.get("climate_state") {
+        let on = cl.get_bool("is_climate_on").unwrap_or(false);
+        let inside = cl.get_f64("inside_temp");
+        let outside = cl.get_f64("outside_temp");
+        let driver = cl.get_f64("driver_temp_setting");
+        let mut parts = Vec::new();
+        parts.push(if on { "ON".to_string() } else { "Off".to_string() });
+        if let Some(t) = inside {
+            parts.push(format!("Inside {:.1}F ({:.1}C)", c_to_f(t), t));
+        }
+        if let Some(t) = outside {
+            parts.push(format!("Outside {:.1}F ({:.1}C)", c_to_f(t), t));
+        }
+        if let Some(t) = driver {
+            parts.push(format!("Set {:.1}F", c_to_f(t)));
+        }
+        println!("Climate:    {}", parts.join(" | "));
+    }
+
+    if let Some(vs) = resp.get("vehicle_state") {
+        let locked = vs.get_bool("locked").unwrap_or(false);
+        let sentry = vs.get_bool("sentry_mode").unwrap_or(false);
+        let valet = vs.get_bool("valet_mode").unwrap_or(false);
+        let odo = vs.get_f64("odometer").unwrap_or(0.0);
+        let version = vs.get_str("car_version").unwrap_or("unknown");
+
+        let mut open_items = Vec::new();
+        if vs.get_i64("df").unwrap_or(0) != 0 { open_items.push("driver-front door"); }
+        if vs.get_i64("dr").unwrap_or(0) != 0 { open_items.push("driver-rear door"); }
+        if vs.get_i64("pf").unwrap_or(0) != 0 { open_items.push("passenger-front door"); }
+        if vs.get_i64("pr").unwrap_or(0) != 0 { open_items.push("passenger-rear door"); }
+        if vs.get_i64("ft").unwrap_or(0) != 0 { open_items.push("frunk"); }
+        if vs.get_i64("rt").unwrap_or(0) != 0 { open_items.push("trunk"); }
+        if vs.get_i64("fd_window").unwrap_or(0) != 0 { open_items.push("driver-front window"); }
+        if vs.get_i64("fp_window").unwrap_or(0) != 0 { open_items.push("passenger-front window"); }
+        if vs.get_i64("rd_window").unwrap_or(0) != 0 { open_items.push("driver-rear window"); }
+        if vs.get_i64("rp_window").unwrap_or(0) != 0 { open_items.push("passenger-rear window"); }
+
+        let closures = if open_items.is_empty() {
+            "all doors/trunks/windows closed".to_string()
+        } else {
+            format!("OPEN: {}", open_items.join(", "))
+        };
+
+        println!(
+            "Security:   {} | Sentry: {} | Valet: {} ({})",
+            if locked { "Locked" } else { "UNLOCKED" },
+            if sentry { "On" } else { "Off" },
+            if valet { "On" } else { "Off" },
+            closures
+        );
+        println!("Odometer:   {:.1} mi", odo);
+
+        let fl = vs.get_f64("tpms_pressure_fl");
+        let fr = vs.get_f64("tpms_pressure_fr");
+        let rl = vs.get_f64("tpms_pressure_rl");
+        let rr = vs.get_f64("tpms_pressure_rr");
+        if let (Some(a), Some(b), Some(c), Some(d)) = (fl, fr, rl, rr) {
+            println!(
+                "Tires:      FL {} | FR {} | RL {} | RR {}",
+                format_psi(a),
+                format_psi(b),
+                format_psi(c),
+                format_psi(d)
+            );
+        }
+
+        if let Some(sw) = vs.get("software_update") {
+            let sw_status = sw.get_str("status").unwrap_or("");
+            let sw_ver = sw.get_str("version").unwrap_or("");
+            let dl = sw.get_i64("download_perc").unwrap_or(0);
+            if !sw_status.is_empty() && !sw_ver.is_empty() {
+                println!(
+                    "Software:   {} (update {} — {}, {}% downloaded)",
+                    version, sw_ver, sw_status, dl
+                );
+            } else {
+                println!("Software:   {}", version);
+            }
+        } else {
+            println!("Software:   {}", version);
+        }
+    }
+}

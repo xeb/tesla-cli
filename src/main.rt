@@ -1,0 +1,464 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+//! Tesla CLI — Tesla Owner API CLI written in Rattle.
+//!
+//! Reads OAuth2 credentials strictly at runtime (either TPM2-sealed via
+//! `systemd-creds` or a local `TESLA_TOKEN_FILE`) through the C HTTP/2 + TLS 1.3
+//! transport shim (`src/transport.c`). No credentials are ever embedded in source or binaries.
+
+mod format;
+mod json;
+mod units;
+
+use std::thread;
+use std::time::Duration;
+
+unsafe extern "C" {
+    /// Executes an authenticated Tesla Owner API request over HTTP/2 + TLS 1.3.
+    /// Returns bytes written into `out` (>= 0), or a negative error code
+    /// (`-(1000 + http_status)` for non-2xx HTTP responses).
+    safe fn tesla_api_request(
+        method: &[u8],
+        path: &[u8],
+        body: &[u8],
+        out: &mut [u8],
+    ) -> i64;
+
+    /// Refreshes the Tesla OAuth access token via auth.tesla.com and persists
+    /// the updated credential store (`$TESLA_TOKEN_FILE` or TPM2 `$TESLA_CRED_PATH`).
+    safe fn tesla_refresh_token(out: &mut [u8]) -> i64;
+}
+
+const RESPONSE_BUF_SIZE: usize = 512 * 1024;
+const TEMP_LO_C_X10: u32 = 150; // 15.0 C (LO)
+const TEMP_HI_C_X10: u32 = 280; // 28.0 C (HI)
+
+fn api_call(method: &str, path: &str, body: &str) -> Result<String, String> {
+    let mut buf = vec![0u8; RESPONSE_BUF_SIZE];
+    let rc = tesla_api_request(
+        method.as_bytes(),
+        path.as_bytes(),
+        body.as_bytes(),
+        &mut buf,
+    );
+    if rc < 0 {
+        if rc <= -1000 {
+            let http_status = (-rc) - 1000;
+            return Err(format!("Tesla API HTTP {} for {} {}", http_status, method, path));
+        }
+        return Err(format!("transport error {} for {} {}", rc, method, path));
+    }
+    let len = (rc as usize).min(buf.len());
+    String::from_utf8(buf[..len].to_vec())
+        .map_err(|_| "invalid UTF-8 response from Tesla API".to_string())
+}
+
+fn fetch_vehicles() -> Result<(String, Vec<format::ProductSummary>), String> {
+    let raw = api_call("GET", "api/1/products", "")?;
+    let parsed = json::parse(&raw)?;
+    let vehicles = format::extract_vehicles(&parsed);
+    Ok((raw, vehicles))
+}
+
+fn resolve_vehicle<'a>(
+    vehicles: &'a [format::ProductSummary],
+    selector: Option<&str>,
+) -> Result<&'a format::ProductSummary, String> {
+    if vehicles.is_empty() {
+        return Err("no vehicles found on this Tesla account".to_string());
+    }
+    match selector {
+        None => Ok(&vehicles[0]),
+        Some(sel) => {
+            for v in vehicles {
+                if v.id == sel || v.vin == sel || v.display_name.eq_ignore_ascii_case(sel) {
+                    return Ok(v);
+                }
+            }
+            Err(format!("no vehicle matching '{}'", sel))
+        }
+    }
+}
+
+fn ensure_awake(v: &format::ProductSummary, max_wait_secs: u32) -> Result<String, String> {
+    if v.state == "online" {
+        return Ok("online".to_string());
+    }
+    let wake_path = format!("api/1/vehicles/{}/wake_up", v.id);
+    let mut elapsed: u32 = 0;
+    loop {
+        let raw = api_call("POST", &wake_path, "{}")?;
+        let parsed = json::parse(&raw)?;
+        let state = parsed
+            .get("response")
+            .and_then(|r| r.get_str("state"))
+            .unwrap_or("unknown")
+            .to_string();
+        if state == "online" {
+            return Ok(state);
+        }
+        if elapsed >= max_wait_secs {
+            return Err(format!(
+                "timed out waiting for {} to wake (last state: {})",
+                v.display_name, state
+            ));
+        }
+        thread::sleep(Duration::from_secs(3));
+        elapsed += 3;
+    }
+}
+
+fn send_vehicle_command(v: &format::ProductSummary, command: &str, body: &str) -> Result<String, String> {
+    let _ = ensure_awake(v, 60)?;
+    let path = format!("api/1/vehicles/{}/command/{}", v.id, command);
+    let raw = api_call("POST", &path, body)?;
+    let parsed = json::parse(&raw)?;
+    if let Some(resp) = parsed.get("response") {
+        if resp.get_bool("result") == Some(false) {
+            let reason = resp.get_str("reason").unwrap_or("unknown reason");
+            return Err(format!("command '{}' rejected: {}", command, reason));
+        }
+    }
+    Ok(raw)
+}
+
+/// Parses a temperature string like `hi`, `high`, `lo`, `low`, `72`, `72f`, `22c`, `21.5c`
+/// into a verified clamped Tesla setpoint in tenths of °C (`150..=280`).
+fn parse_temp_c_x10(spec: &str) -> Result<u32, String> {
+    let lower = spec.trim().to_ascii_lowercase();
+    if lower == "hi" || lower == "high" || lower == "max" {
+        return Ok(TEMP_HI_C_X10);
+    }
+    if lower == "lo" || lower == "low" || lower == "min" {
+        return Ok(TEMP_LO_C_X10);
+    }
+    let (num_str, is_c) = if let Some(s) = lower.strip_suffix('c') {
+        (s.trim(), true)
+    } else if let Some(s) = lower.strip_suffix('f') {
+        (s.trim(), false)
+    } else {
+        // Heuristic: values >= 40 are Fahrenheit; lower values are Celsius.
+        let val = lower
+            .parse::<f64>()
+            .map_err(|_| format!("invalid temperature '{}'", spec))?;
+        let c = if val >= 40.0 { (val - 32.0) * 5.0 / 9.0 } else { val };
+        let c_x10 = if c <= 0.0 { 0u32 } else { (c * 10.0 + 0.5) as u32 };
+        return Ok(units::clamp_temp_c_x10(c_x10));
+    };
+
+    let val = num_str
+        .parse::<f64>()
+        .map_err(|_| format!("invalid temperature '{}'", spec))?;
+    let c = if is_c { val } else { (val - 32.0) * 5.0 / 9.0 };
+    let c_x10 = if c <= 0.0 { 0u32 } else { (c * 10.0 + 0.5) as u32 };
+    Ok(units::clamp_temp_c_x10(c_x10))
+}
+
+fn format_c_x10(c_x10: u32) -> String {
+    format!("{}.{}", c_x10 / 10, c_x10 % 10)
+}
+
+fn format_f_from_c_x10(c_x10: u32) -> String {
+    let f = (c_x10 as f64 / 10.0) * 9.0 / 5.0 + 32.0;
+    format!("{:.1}F", f)
+}
+
+fn print_usage() {
+    println!("tesla — Tesla Owner API CLI (written in Rattle)");
+    println!();
+    println!("Usage:");
+    println!("  tesla [status] [vehicle] [--json]               Show live vehicle status (default)");
+    println!("  tesla list [--json]                             List vehicles without waking");
+    println!("  tesla raw [vehicle]                             Print raw vehicle_data JSON");
+    println!("  tesla wake [vehicle] [--wait]                   Wake a sleeping vehicle");
+    println!("  tesla climate on [--hi|--lo|--temp <T>] [--defrost] [vehicle]");
+    println!("                                                  Start climate (wakes car automatically)");
+    println!("  tesla climate off [vehicle]                     Stop climate");
+    println!("  tesla climate temp <hi|lo|72f|22c> [vehicle]    Set driver & passenger temps");
+    println!("  tesla lock [vehicle]                            Lock doors");
+    println!("  tesla unlock [vehicle]                          Unlock doors");
+    println!("  tesla charge start|stop|limit <50-100> [vehicle]");
+    println!("                                                  Control charging");
+    println!("  tesla seat <driver|passenger> <0-3> [vehicle]   Set front seat heater level");
+    println!("  tesla cmd <name> [json_body]                    Send raw vehicle command endpoint");
+    println!("  tesla refresh                                   Refresh OAuth token and persist credentials");
+    println!("  tesla help                                      Show this help message");
+}
+
+fn run() -> Result<(), String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut json_mode = false;
+    let mut wait_mode = false;
+    let mut defrost_mode = false;
+    let mut temp_override: Option<u32> = None;
+    let mut positional: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--json" {
+            json_mode = true;
+        } else if arg == "--wait" {
+            wait_mode = true;
+        } else if arg == "--defrost" {
+            defrost_mode = true;
+        } else if arg == "--hi" || arg == "--high" {
+            temp_override = Some(TEMP_HI_C_X10);
+        } else if arg == "--lo" || arg == "--low" {
+            temp_override = Some(TEMP_LO_C_X10);
+        } else if arg == "--temp" {
+            i += 1;
+            let Some(val) = args.get(i) else {
+                return Err("--temp requires a value (e.g. hi, lo, 72f, 22c)".to_string());
+            };
+            temp_override = Some(parse_temp_c_x10(val)?);
+        } else if arg == "-h" || arg == "--help" {
+            print_usage();
+            return Ok(());
+        } else {
+            positional.push(args[i].clone());
+        }
+        i += 1;
+    }
+
+    let cmd = positional.first().map(|s| s.as_str()).unwrap_or("status");
+
+    match cmd {
+        "help" => {
+            print_usage();
+            Ok(())
+        }
+        "refresh" => {
+            let mut buf = vec![0u8; 4096];
+            let rc = tesla_refresh_token(&mut buf);
+            if rc < 0 {
+                return Err(format!("token refresh failed (code {})", rc));
+            }
+            let len = (rc as usize).min(buf.len());
+            let msg = String::from_utf8_lossy(&buf[..len]);
+            println!("{}", msg);
+            Ok(())
+        }
+        "list" => {
+            let (raw, vehicles) = fetch_vehicles()?;
+            if json_mode {
+                println!("{}", raw);
+            } else {
+                format::print_vehicle_list(&vehicles);
+            }
+            Ok(())
+        }
+        "status" | "raw" => {
+            let selector = positional.get(1).map(|s| s.as_str());
+            let (_, vehicles) = fetch_vehicles()?;
+            let v = resolve_vehicle(&vehicles, selector)?;
+            let path = format!("api/1/vehicles/{}/vehicle_data", v.id);
+            let raw = api_call("GET", &path, "")?;
+            if cmd == "raw" || json_mode {
+                println!("{}", raw);
+            } else {
+                let parsed = json::parse(&raw)?;
+                format::print_vehicle_status(v, &parsed);
+            }
+            Ok(())
+        }
+        "wake" => {
+            let selector = positional.get(1).map(|s| s.as_str());
+            let (_, vehicles) = fetch_vehicles()?;
+            let v = resolve_vehicle(&vehicles, selector)?;
+            if wait_mode {
+                let state = ensure_awake(v, 60)?;
+                println!("{} ({}) is now {}", v.display_name, v.vin, state);
+                return Ok(());
+            }
+            let path = format!("api/1/vehicles/{}/wake_up", v.id);
+            let raw = api_call("POST", &path, "{}")?;
+            if json_mode {
+                println!("{}", raw);
+            } else {
+                let parsed = json::parse(&raw)?;
+                let state = parsed
+                    .get("response")
+                    .and_then(|r| r.get_str("state"))
+                    .unwrap_or("unknown");
+                println!("Wake sent to {} ({}): state={}", v.display_name, v.vin, state);
+            }
+            Ok(())
+        }
+        "climate" => {
+            let sub = positional.get(1).map(|s| s.as_str()).unwrap_or("");
+            let (_, vehicles) = fetch_vehicles()?;
+            match sub {
+                "on" => {
+                    let selector = positional.get(2).map(|s| s.as_str());
+                    let v = resolve_vehicle(&vehicles, selector)?;
+                    if let Some(c_x10) = temp_override {
+                        let c_str = format_c_x10(c_x10);
+                        let body = format!("{{\"driver_temp\":{},\"passenger_temp\":{}}}", c_str, c_str);
+                        let _ = send_vehicle_command(v, "set_temps", &body)?;
+                    }
+                    let raw = send_vehicle_command(v, "auto_conditioning_start", "{}")?;
+                    if defrost_mode {
+                        let _ = send_vehicle_command(v, "set_preconditioning_max", "{\"on\":true}")?;
+                    }
+                    if json_mode {
+                        println!("{}", raw);
+                    } else if let Some(c_x10) = temp_override {
+                        let label = if c_x10 >= TEMP_HI_C_X10 {
+                            "HI (28.0C / 82.4F)".to_string()
+                        } else if c_x10 <= TEMP_LO_C_X10 {
+                            "LO (15.0C / 59.0F)".to_string()
+                        } else {
+                            format!("{}C ({})", format_c_x10(c_x10), format_f_from_c_x10(c_x10))
+                        };
+                        let extra = if defrost_mode { " + Max Defrost" } else { "" };
+                        println!("Climate ON for {} at {}{}", v.display_name, label, extra);
+                    } else {
+                        let extra = if defrost_mode { " + Max Defrost" } else { "" };
+                        println!("Climate ON for {}{}", v.display_name, extra);
+                    }
+                    Ok(())
+                }
+                "off" => {
+                    let selector = positional.get(2).map(|s| s.as_str());
+                    let v = resolve_vehicle(&vehicles, selector)?;
+                    let raw = send_vehicle_command(v, "auto_conditioning_stop", "{}")?;
+                    if json_mode {
+                        println!("{}", raw);
+                    } else {
+                        println!("Climate OFF for {}", v.display_name);
+                    }
+                    Ok(())
+                }
+                "temp" => {
+                    let Some(spec) = positional.get(2) else {
+                        return Err("usage: tesla climate temp <hi|lo|72f|22c> [vehicle]".to_string());
+                    };
+                    let c_x10 = parse_temp_c_x10(spec)?;
+                    let selector = positional.get(3).map(|s| s.as_str());
+                    let v = resolve_vehicle(&vehicles, selector)?;
+                    let c_str = format_c_x10(c_x10);
+                    let body = format!("{{\"driver_temp\":{},\"passenger_temp\":{}}}", c_str, c_str);
+                    let raw = send_vehicle_command(v, "set_temps", &body)?;
+                    if json_mode {
+                        println!("{}", raw);
+                    } else {
+                        println!(
+                            "Set {} climate temp to {}C ({})",
+                            v.display_name,
+                            c_str,
+                            format_f_from_c_x10(c_x10)
+                        );
+                    }
+                    Ok(())
+                }
+                _ => Err("usage: tesla climate <on|off|temp> ...".to_string()),
+            }
+        }
+        "lock" => {
+            let selector = positional.get(1).map(|s| s.as_str());
+            let (_, vehicles) = fetch_vehicles()?;
+            let v = resolve_vehicle(&vehicles, selector)?;
+            let raw = send_vehicle_command(v, "door_lock", "{}")?;
+            if json_mode { println!("{}", raw); } else { println!("Locked {}", v.display_name); }
+            Ok(())
+        }
+        "unlock" => {
+            let selector = positional.get(1).map(|s| s.as_str());
+            let (_, vehicles) = fetch_vehicles()?;
+            let v = resolve_vehicle(&vehicles, selector)?;
+            let raw = send_vehicle_command(v, "door_unlock", "{}")?;
+            if json_mode { println!("{}", raw); } else { println!("Unlocked {}", v.display_name); }
+            Ok(())
+        }
+        "charge" => {
+            let sub = positional.get(1).map(|s| s.as_str()).unwrap_or("");
+            let (_, vehicles) = fetch_vehicles()?;
+            match sub {
+                "start" => {
+                    let selector = positional.get(2).map(|s| s.as_str());
+                    let v = resolve_vehicle(&vehicles, selector)?;
+                    let raw = send_vehicle_command(v, "charge_start", "{}")?;
+                    if json_mode { println!("{}", raw); } else { println!("Started charging {}", v.display_name); }
+                    Ok(())
+                }
+                "stop" => {
+                    let selector = positional.get(2).map(|s| s.as_str());
+                    let v = resolve_vehicle(&vehicles, selector)?;
+                    let raw = send_vehicle_command(v, "charge_stop", "{}")?;
+                    if json_mode { println!("{}", raw); } else { println!("Stopped charging {}", v.display_name); }
+                    Ok(())
+                }
+                "limit" => {
+                    let Some(pct_str) = positional.get(2) else {
+                        return Err("usage: tesla charge limit <50-100> [vehicle]".to_string());
+                    };
+                    let raw_pct = pct_str
+                        .parse::<u32>()
+                        .map_err(|_| format!("invalid charge limit '{}'", pct_str))?;
+                    let pct = units::clamp_charge_limit(raw_pct);
+                    let selector = positional.get(3).map(|s| s.as_str());
+                    let v = resolve_vehicle(&vehicles, selector)?;
+                    let body = format!("{{\"percent\":{}}}", pct);
+                    let raw = send_vehicle_command(v, "set_charge_limit", &body)?;
+                    if json_mode { println!("{}", raw); } else { println!("Set {} charge limit to {}%", v.display_name, pct); }
+                    Ok(())
+                }
+                _ => Err("usage: tesla charge <start|stop|limit> ...".to_string()),
+            }
+        }
+        "seat" => {
+            let Some(seat_name) = positional.get(1) else {
+                return Err("usage: tesla seat <driver|passenger> <0-3> [vehicle]".to_string());
+            };
+            let Some(lvl_str) = positional.get(2) else {
+                return Err("usage: tesla seat <driver|passenger> <0-3> [vehicle]".to_string());
+            };
+            let heater_id: u32 = match seat_name.to_ascii_lowercase().as_str() {
+                "driver" | "left" | "0" => 0,
+                "passenger" | "right" | "1" => 1,
+                other => return Err(format!("unknown seat '{}' (use driver or passenger)", other)),
+            };
+            let level = lvl_str
+                .parse::<u32>()
+                .map_err(|_| format!("invalid seat heater level '{}' (use 0-3)", lvl_str))?;
+            if level > 3 {
+                return Err("seat heater level must be 0..=3".to_string());
+            }
+            let selector = positional.get(3).map(|s| s.as_str());
+            let (_, vehicles) = fetch_vehicles()?;
+            let v = resolve_vehicle(&vehicles, selector)?;
+            let body = format!("{{\"heater\":{},\"level\":{}}}", heater_id, level);
+            let raw = send_vehicle_command(v, "remote_seat_heater_request", &body)?;
+            if json_mode {
+                println!("{}", raw);
+            } else {
+                println!("Set {} {} seat heater to level {}", v.display_name, seat_name, level);
+            }
+            Ok(())
+        }
+        "cmd" => {
+            let Some(command_name) = positional.get(1) else {
+                return Err("usage: tesla cmd <command_name> [json_body]".to_string());
+            };
+            let body = positional.get(2).map(|s| s.as_str()).unwrap_or("{}");
+            let (_, vehicles) = fetch_vehicles()?;
+            let v = resolve_vehicle(&vehicles, None)?;
+            let raw = send_vehicle_command(v, command_name, body)?;
+            println!("{}", raw);
+            Ok(())
+        }
+        other => Err(format!("unknown subcommand '{}' (run `tesla --help`)", other)),
+    }
+}
+
+fn main() -> u8 {
+    match run() {
+        Ok(()) => 0,
+        Err(msg) => {
+            eprintln!("error: {}", msg);
+            1
+        }
+    }
+}

@@ -1,0 +1,66 @@
+#![dialect(Rattle)]
+
+//! Verified unit-conversion and bounds-checking helpers in plain Rattle.
+//!
+//! Every function here is marked `#[total]` (guaranteed termination and zero panics)
+//! and carries formal AnTT contracts checked by the Rattle compiler.
+
+/// Splits a duration in minutes into `(hours, remaining_minutes)`.
+#[total]
+pub fn split_hours_minutes(total_minutes: u32) -> (u32, u32)
+    ensures { (result.0 * 60 + result.1 ≡ total_minutes) × (result.1 < 60) }
+{
+    (total_minutes / 60, total_minutes % 60)
+}
+
+/// Clamps a battery state-of-charge or charge-limit percentage into `0..=100`.
+#[total]
+pub fn clamp_percent(pct: u32) -> u32
+    ensures { result ≤ 100 }
+{
+    if pct > 100 {
+        100
+    } else {
+        pct
+    }
+}
+
+/// Clamps a Tesla charge limit percentage into the valid `50..=100` range.
+#[total]
+pub fn clamp_charge_limit(pct: u32) -> u32
+    ensures { (50 ≤ result) × (result ≤ 100) }
+{
+    if pct < 50 {
+        50
+    } else if pct > 100 {
+        100
+    } else {
+        pct
+    }
+}
+
+/// Clamps a cabin climate temperature setpoint (in tenths of °C) into Tesla's
+/// valid `[15.0°C (LO), 28.0°C (HI)]` range (`150..=280`).
+#[total]
+pub fn clamp_temp_c_x10(c_x10: u32) -> u32
+    ensures { (150 ≤ result) × (result ≤ 280) }
+{
+    if c_x10 < 150 {
+        150
+    } else if c_x10 > 280 {
+        280
+    } else {
+        c_x10
+    }
+}
+
+/// Converts tire pressure from milli-bar (e.g. `2825` for `2.825 bar`) into
+/// tenths of PSI (e.g. `410` for `41.0 psi`) without floating-point rounding drift
+/// or integer overflow.
+#[total]
+pub fn mbar_to_psi_x10(mbar: u32) -> u32
+    requires { mbar ≤ 10_000 }
+    ensures { result ≤ 1_500 }
+{
+    (mbar * 145_038 + 500_000) / 1_000_000
+}

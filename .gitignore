@@ -1,0 +1,40 @@
+# Bazel build symlinks, caches, and lockfiles
+/bazel-*
+MODULE.bazel.lock
+
+# Compiled binaries and Rattle/C/Rust build artifacts
+/tesla
+/tesla_dev
+/build/
+/target/
+*.o
+*.a
+*.so
+*.dylib
+*.exe
+*.out
+*.rto
+*.rts
+*.rti
+*.rtc
+*.rtb
+*.rtg
+*.rtm
+*.verdict
+*.verdict.*
+
+# Private local agent skills, personal schedules, and credentials/secrets
+.agents/
+tools/scheduled_*
+*.cred
+*.key
+*.pem
+*.p8
+*.env
+.env
+.env.*
+cache.json
+token.json
+secrets/
+*.log
+*.done

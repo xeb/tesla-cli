@@ -1,0 +1,25 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+cc_library(
+    name = "transport",
+    srcs = ["src/transport.c"],
+)
+
+# Formally verified Rattle binary (takes the C transport FFI contracts as axioms).
+rattle_binary(
+    name = "tesla",
+    axioms = ["tesla"],
+    cc_deps = [":transport"],
+    foreign_stack = 262144,
+    deps = ["@rattle//library/std"],
+)
+
+# Fast unproved build for rapid iteration.
+rattle_binary(
+    name = "tesla_dev",
+    cc_deps = [":transport"],
+    foreign_stack = 262144,
+    proved = False,
+    deps = ["@rattle//library/std"],
+)
